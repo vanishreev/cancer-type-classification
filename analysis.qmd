@@ -1,0 +1,1722 @@
+---
+title: "Classifying 14 Tumor Types from Gene Expression"
+subtitle: "Global Cancer Map"
+author: "Vanishree Venkatachalapathy"
+date: last-modified
+params:
+  tuning_workers: 3
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    embed-resources: true
+    fig-cap-location: bottom
+    tbl-cap-location: top
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Research Question
+
+**How accurately can gene-expression measurements predict a tumor's tissue of origin across 14 cancer types, and how does probe selection affect prediction compared with models using all probes?**
+
+The tissue where a cancer starts helps guide treatment. When the primary site is unknown, the treatment decision is harder. The American Cancer Society estimates about 67,800 cases of cancer of unknown primary in the United States in 2026. [American Cancer Society](https://www.cancer.org/cancer/types/cancer-unknown-primary/about/key-statistics.html)
+
+### Literature Review
+
+Ramaswamy and colleagues used expression profiles to distinguish 14 tumor types and reported 78% overall accuracy on 54 held-out tumors. That study provides the benchmark for this analysis. Pavlidis and Pentheroudakis described the clinical challenge of treating cancer of unknown primary. In a single-arm study, Hainsworth and colleagues reported 12.5 months median survival with assay-directed treatment. Randomized trials have reported mixed results. Hayashi and colleagues found no survival benefit from site-specific therapy in their randomized trial. The Fudan CUP-001 trial found longer median progression-free survival with assay-guided therapy, 9.6 versus 6.6 months. The present project evaluates prediction of tissue of origin. [Ramaswamy et al., 2001](https://pmc.ncbi.nlm.nih.gov/articles/PMC64998/) · [Pavlidis and Pentheroudakis, 2012](https://pubmed.ncbi.nlm.nih.gov/22414598/) · [Hainsworth et al., 2013](https://pubmed.ncbi.nlm.nih.gov/23032625/) · [Hayashi et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30653423/) · [Liu et al., 2024](https://pubmed.ncbi.nlm.nih.gov/39068945/)
+
+## About the Dataset
+
+The Global Cancer Map dataset was developed by Ramaswamy and colleagues to investigate whether gene-expression patterns could distinguish 14 cancer types. Snap-frozen tissue specimens were obtained through the NCI/Cooperative Human Tissue Network and several US referral hospitals, including Massachusetts General Hospital, Dana-Farber Cancer Institute, Brigham and Women's Hospital, Children's Hospital, and Memorial Sloan-Kettering Cancer Center. Centralized clinical and pathology review confirmed each tumor's diagnosis and tissue of origin. [Ramaswamy et al., 2001](https://doi.org/10.1073/pnas.211566398)
+
+Tumor specimens were collected before treatment, primarily from the original tumor site, and were enriched to contain more than 50% malignant cells. The study used anonymized specimens under an institutional review board-approved discarded-tissue protocol.
+
+RNA extracted from whole tumors was analyzed using Affymetrix Hu6800 and Hu35KsubA microarrays. Together, these arrays measured **16,063 probe sets**. Each probe set was treated as a separate predictor, although multiple probe sets can correspond to the same gene. The supplied expression values are Affymetrix "average difference" measurements calculated from matched and mismatched probe signals.
+
+The original study screened samples for RNA quality and microarray scan quality. Of 314 tumor specimens and 98 normal specimens processed, **218 tumors and 90 normal specimens passed quality control**. This project uses only the supplied training and test tumor datasets:
+
+| Dataset | Samples | Composition |
+|---|---:|---|
+| Training set | 144 | Primary tumors across 14 cancer types |
+| Test set | 54 | 46 primary tumors and 8 metastatic tumors |
+
+The normal specimens and separate 20-sample poorly differentiated tumor dataset are outside this project's analysis. [Study supplementary information](https://pubs.broadinstitute.org/mpr/projects/Global_Cancer_Map/PNAS_Supplementary_Information.pdf)
+
+Each tumor has 16,063 gene-expression measurements, which serve as predictors. The outcome is its cancer type, defined by tissue of origin. Metastatic tumors are evaluated according to where the cancer originally began.
+
+::: {.callout-note title="Interpretation" icon=false}
+
+The project files do not provide usable sample-level information on age, sex, collection center, tumor purity, or laboratory batch. Although the study required more than 50% malignant cells, individual purity measurements are unavailable. These factors could influence expression patterns and prediction performance, but their effects cannot be assessed directly in this analysis.
+
+:::
+
+## Data Preparation
+
+The analysis uses four files from the published Global Cancer Map. Before rendering, place the `global-cancer-map` folder inside `data/raw/`. The loading code checks the file fingerprints before reading the data. [Global Cancer Map supplement](https://pubs.broadinstitute.org/mpr/projects/Global_Cancer_Map/PNAS_Supplementary_Information.pdf)
+
+```{r}
+#| label: load-analysis-tools
+
+
+required <- c("e1071", "glmnet", "flextable", "ggplot2", "knitr", "here", "digest")
+missing_packages <- required[!vapply(required, requireNamespace, logical(1L), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Install the following R packages before rendering: ", paste(missing_packages, collapse = ", "))
+}
+
+# Use the same readable table style throughout.
+flextable::set_flextable_defaults(font.size = 10, theme_fun = flextable::theme_booktabs)
+model_names <- c("Multinomial ridge", "All-probe linear SVM",
+                 "t-ranked linear SVM", "Shrunken-centroid linear SVM")
+display_types <- c(
+  "Breast", "Prostate", "Lung", "Colorectal", "Lymphoma", "Bladder",
+  "Melanoma", "Uterine adenocarcinoma", "Leukemia", "Renal",
+  "Pancreatic", "Ovarian", "Mesothelioma", "Central nervous system"
+)
+```
+
+```{r}
+#| label: define-data-readers-and-svm-prediction
+
+read_res <- function(path) {
+  header <- readLines(path, n = 3L)
+  if (length(header) != 3L) stop("RES header is incomplete.")
+  fields <- strsplit(header[1L], "\t", fixed = TRUE)[[1L]]
+  if (length(fields) < 3L) stop("RES header contains no sample IDs.")
+  columns <- seq.int(3L, length(fields), by = 2L)
+  sample_ids <- trimws(fields[columns])
+  res <- read.delim(path, skip = 3L, header = FALSE, quote = "",
+                    row.names = NULL, fill = FALSE)
+  expected_columns <- 2L + 2L * length(sample_ids)
+  # The original RES export can have an empty trailing field.
+  if (ncol(res) == expected_columns + 1L &&
+      all(is.na(res[[ncol(res)]]) | res[[ncol(res)]] == "")) {
+    res <- res[, seq_len(expected_columns), drop = FALSE]
+  }
+  declared_probes <- suppressWarnings(as.integer(trimws(header[3L])))
+  if (is.na(declared_probes) || nrow(res) != declared_probes ||
+      ncol(res) != expected_columns) {
+    stop("RES header dimensions differ from the expression data.")
+  }
+  probe_ids <- as.character(res[[2L]])
+  if (anyNA(sample_ids) || any(!nzchar(sample_ids)) || anyDuplicated(sample_ids) ||
+      anyNA(probe_ids) || any(!nzchar(probe_ids)) || anyDuplicated(probe_ids)) {
+    stop("RES sample and probe IDs must be present and unique.")
+  }
+  x <- t(as.matrix(res[, columns, drop = FALSE]))
+  if (!is.numeric(x) || !all(is.finite(x))) {
+    stop("RES expression readings must be finite numbers.")
+  }
+  dimnames(x) <- list(sample_ids, probe_ids)
+  x
+}
+
+read_cls <- function(path, sample_ids, cancer_types) {
+  header <- readLines(path, n = 2L)
+  if (length(header) != 2L || !grepl("^\\s*#", header[2L])) {
+    stop("CLS categorical header is incomplete.")
+  }
+  dimensions <- scan(text = header[1L], what = integer(), quiet = TRUE)
+  class_names <- scan(text = sub("^\\s*#", "", header[2L]), what = character(),
+                      quiet = TRUE, quote = "", comment.char = "")
+  class_names <- gsub("__", " ", class_names, fixed = TRUE)
+  codes <- scan(path, skip = 2L, what = character(), quiet = TRUE,
+                quote = "", comment.char = "")
+  if (length(dimensions) != 3L || anyNA(dimensions) ||
+      dimensions[3L] != 1L || dimensions[1L] != length(sample_ids) ||
+      length(codes) != length(sample_ids) ||
+      dimensions[2L] != length(class_names) ||
+      length(unique(codes)) != length(class_names) ||
+      anyDuplicated(class_names) || !all(class_names %in% cancer_types)) {
+    stop("CLS dimensions or class names are inconsistent with the RES data or model.")
+  }
+
+  # A paired CLS file lists labels in RES sample order.
+  labels <- class_names[match(codes, unique(codes))]
+  text_codes <- gsub("__", " ", codes, fixed = TRUE)
+  if (all(text_codes %in% class_names) && !identical(labels, text_codes)) {
+    stop("The CLS text labels conflict with the header's class order.")
+  }
+  setNames(labels, sample_ids)
+}
+
+standardize_svm_tumors <- function(raw_x) {
+  cube_root <- sign(raw_x) * abs(raw_x)^(1 / 3)
+  t(scale(t(cube_root)))
+}
+
+predict_svm_models <- function(models, check_scores) {
+  margins <- lapply(models, function(model) {
+    prediction <- predict(model, check_scores, decision.values = TRUE)
+    score <- attr(prediction, "decision.values")
+    direction <- if (colnames(score)[1L] == "target/rest") 1 else -1
+    direction * as.numeric(score)
+  })
+  names(models)[max.col(do.call(cbind, margins), ties.method = "first")]
+}
+
+predict_refit_svm <- function(model, raw_x) {
+  stopifnot(is.matrix(raw_x), is.numeric(raw_x), all(is.finite(raw_x)),
+            !is.null(colnames(raw_x)), !anyDuplicated(colnames(raw_x)),
+            all(model$input_probes %in% colnames(raw_x)))
+  normalized <- standardize_svm_tumors(raw_x[, model$input_probes, drop = FALSE])
+  stopifnot(all(is.finite(normalized)))
+  scores <- normalized[, model$selected_probes, drop = FALSE] %*% model$projection
+  predict_svm_models(model$models, scores)
+}
+```
+
+This chunk reads the training data, pairs labels with the expression-file sample order, and counts quality issues. These checks establish that the model inputs are complete and consistently identified.
+
+```{r}
+#| label: import-and-check-training-data
+#| tbl-cap: "Training data dimensions and quality checks."
+
+here::i_am("analysis.qmd")
+train_expression_path <- here::here("data", "raw", "global-cancer-map", "GCM_Training.res")
+train_label_path <- here::here("data", "raw", "global-cancer-map", "GCM_Training.cls")
+test_expression_path <- here::here("data", "raw", "global-cancer-map", "GCM_Test.res")
+test_label_path <- here::here("data", "raw", "global-cancer-map", "GCM_Test.cls")
+
+input_paths <- c(train_expression_path, train_label_path, test_expression_path, test_label_path)
+expected_sha256 <- c(
+  "GCM_Training.res" = "e52830aabaf3a1cd1f647e23424c82ae0e45bd5329714cd4dd7e384201df415c",
+  "GCM_Training.cls" = "ed8108d2c3d1f3bf430ddfda86742ef97f34b8c1913cb8fb8d2c05a5ff49d997",
+  "GCM_Test.res" = "ed4c1d978536951bb6549fd5245850615fc5d89acbe559529d16e6ab7d3482f6",
+  "GCM_Test.cls" = "3bc2eaf45f79c532aa8b832f7abf438855f5ba8169ffbad43c1b3640e7b04737"
+)
+missing <- input_paths[!file.exists(input_paths)]
+if (length(missing)) {
+  stop("Place these files in data/raw/global-cancer-map/: ",
+       paste(basename(missing), collapse = ", "))
+}
+actual_sha256 <- vapply(input_paths, function(path) digest::digest(path, algo = "sha256", file = TRUE),
+                        FUN.VALUE = character(1L), USE.NAMES = FALSE)
+changed <- actual_sha256 != expected_sha256[basename(input_paths)]
+if (any(changed)) stop("Dataset files differ from the published inputs: ",
+                       paste(basename(input_paths[changed]), collapse = ", "))
+
+x_train <- read_res(train_expression_path)
+label_path <- train_label_path
+label_header <- readLines(label_path, n = 2L)
+types <- strsplit(trimws(label_header[2L]), "[[:space:]]+")[[1L]][-1L]
+types <- gsub("__", " ", types, fixed = TRUE)
+training_labels <- read_cls(label_path, rownames(x_train), types)
+training_type <- factor(training_labels, levels = types)
+stopifnot(identical(dim(x_train), c(144L, 16063L)),
+          length(types) == 14L, !anyNA(training_type))
+
+# Display the checks that determine whether values need handling.
+probe_sd <- apply(x_train, 2L, sd)
+quality <- data.frame(
+  Check = c("Training tumors", "Expression probes", "Cancer types",
+            "Missing outcome labels", "Missing expression readings",
+            "Infinite expression readings", "Duplicate sample IDs",
+            "Duplicate probe IDs", "Constant probes"),
+  Count = c(nrow(x_train), ncol(x_train), nlevels(training_type),
+            sum(is.na(training_type)), sum(is.na(x_train)),
+            sum(is.infinite(x_train)), sum(duplicated(rownames(x_train))),
+            sum(duplicated(colnames(x_train))), sum(probe_sd == 0))
+)
+stopifnot(all(quality$Count[4:8] == 0), all(is.finite(x_train)))
+flextable::flextable(quality) |>
+  flextable::colformat_int(j = "Count", big.mark = ",") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The data contain `r nrow(x_train)` tumors and `r ncol(x_train)` probes. Missing labels, missing or infinite readings, and duplicate identifiers total `r sum(quality$Count[4:8])`. All training tumors contribute to the analysis. There are approximately `r round(ncol(x_train) / nrow(x_train))` probes per training tumor, which motivates regularization and careful validation.
+
+:::
+
+### Cube root Transformation  
+This chunk takes the signed cube root of every reading, then centers and scales each tumor across all probes. The cube root compresses large readings while accommodating negative measurements. Sample-wise scaling emphasizes the expression pattern within each tumor.
+
+```{r}
+#| label: prepare-cube-root-standardized-expression
+#| tbl-cap: "Verification of within-tumor standardization."
+
+x_train_cuberoot <- sign(x_train) * abs(x_train)^(1 / 3)
+x_train_svm <- standardize_svm_tumors(x_train)
+
+# Check every transformed profile before fitting.
+tumor_means <- rowMeans(x_train_svm)
+tumor_sds <- apply(x_train_svm, 1L, sd)
+stopifnot(all(is.finite(x_train_svm)), all(abs(tumor_means) < 1e-8),
+          all(abs(tumor_sds - 1) < 1e-8))
+standardization_checks <- data.frame(
+  Check = c("Mean approximately zero", "SD approximately one"),
+  Passing = c(sum(abs(tumor_means) < 1e-8), sum(abs(tumor_sds - 1) < 1e-8)),
+  Tumors = nrow(x_train_svm)
+)
+flextable::flextable(standardization_checks) |> flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+All `r nrow(x_train_svm)` tumors passed the scaling checks. Each tumor uses its own readings for this transformation, so it can also be applied to a new tumor on its own. Final prediction applies the transformation across all 16,063 probes before selecting the fitted model’s probes.
+
+:::
+
+## EDA
+
+This chunk plots the number of training tumors in each cancer type. Class counts help explain why overall accuracy and balanced accuracy can differ.
+
+```{r}
+#| label: fig-training-class-counts
+#| fig-alt: "Horizontal bars show 24 leukemia tumors, 16 lymphoma and CNS tumors, and eight tumors in every other training class."
+#| fig-cap: "Training samples by cancer type."
+#| fig-width: 9
+#| fig-height: 5.5
+
+class_counts <- data.frame(Cancer = display_types, Tumors = as.integer(table(training_type)))
+ggplot2::ggplot(class_counts, ggplot2::aes(Tumors, reorder(Cancer, Tumors))) +
+  ggplot2::geom_col(fill = "#245B78", width = 0.7) +
+  ggplot2::geom_text(ggplot2::aes(label = Tumors), hjust = -0.3) +
+  ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.12))) +
+  ggplot2::labs(x = "Training tumors", y = "Cancer type") +
+  ggplot2::theme_minimal(base_size = 12) +
+  ggplot2::theme(panel.grid.major.y = ggplot2::element_blank())
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Leukemia contributes 24 tumors, lymphoma and CNS each contribute 16, and the other 11 classes each contribute eight. Correct predictions for larger classes contribute more to overall accuracy. Balanced accuracy gives each of the 14 cancer types equal weight.
+
+:::
+
+This chunk displays the reading distribution at each preprocessing stage. Each histogram shows the central 99% of its readings to make the shape visible, with the displayed interval stated in the panel.
+
+```{r}
+#| label: fig-expression-preprocessing
+#| fig-alt: "Three histograms compare raw, cube-rooted, and within-tumor standardized readings in the central 99 percent of their respective distributions."
+#| fig-cap: "Expression distributions before and after preprocessing."
+#| fig-width: 11
+#| fig-height: 4
+
+profiles <- list(Raw = x_train, `Cube root` = x_train_cuberoot,
+                 Standardized = x_train_svm)
+histogram_data <- do.call(rbind, lapply(names(profiles), function(stage) {
+  values <- as.vector(profiles[[stage]])
+  limits <- as.numeric(quantile(values, c(0.005, 0.995)))
+  bins <- hist(values, breaks = seq(min(values), max(values), length.out = 1201L),
+               plot = FALSE)
+  visible <- bins$mids >= limits[1L] & bins$mids <= limits[2L]
+  data.frame(
+    Stage = sprintf("%s\nCentral 99%% from %.1f to %.1f", stage, limits[1L], limits[2L]),
+    Reading = bins$mids[visible], Count = bins$counts[visible],
+    Width = diff(bins$breaks)[visible]
+  )
+}))
+histogram_data$Stage <- factor(histogram_data$Stage, levels = unique(histogram_data$Stage))
+ggplot2::ggplot(histogram_data, ggplot2::aes(Reading, Count)) +
+  ggplot2::geom_col(ggplot2::aes(width = Width), fill = "#276678") +
+  ggplot2::facet_wrap(~ Stage, scales = "free", nrow = 1) +
+  ggplot2::scale_y_continuous(labels = scales::label_comma()) +
+  ggplot2::labs(x = "Expression reading", y = "Measurements") +
+  ggplot2::theme_minimal(base_size = 11)
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The raw readings have a long upper tail. The cube root reduces the influence of very large readings. The final stage puts each tumor's profile on a common mean and scale. The plots describe the measurements and motivate the preprocessing shared by all models.
+
+:::
+
+This exploratory PCA uses the raw training expression values, with each probe centered and scaled across tumors. This differs from the cube-root transformation and within-tumor standardization used by the classifiers. PCA summarizes broad patterns in the training data; its components are not used as model inputs.
+
+This chunk excludes probes with no variation and calculates the principal components without cancer labels. Centering and scaling each probe prevents differences in probe scale from dominating the plot.
+
+```{r}
+#| label: calculate-training-pca
+
+# Give each varying probe a common scale across training tumors.
+pca_keep_probes <- apply(x_train, 2L, sd) > 0
+training_pca <- prcomp(x_train[, pca_keep_probes, drop = FALSE],
+                      center = TRUE, scale. = TRUE)
+pca_variance_share <- training_pca$sdev^2 / sum(training_pca$sdev^2)
+
+# Add cancer labels only after calculating the components.
+pca_display <- data.frame(
+  PC1 = training_pca$x[, 1L], PC2 = training_pca$x[, 2L],
+  Cancer = factor(training_type, levels = types, labels = display_types)
+)
+```
+
+This chunk shows how much variation the first 5 components explain, individually and together. This helps judge how much information the two-dimensional plot leaves out.
+
+```{r}
+#| label: tab-training-pca-variance
+#| tbl-cap: "Variance explained by the first 5 principal components of the training data."
+
+# Report each component's contribution and the running total.
+pca_variance_table <- data.frame(
+  Component = paste0("PC", 1:5),
+  `Variance explained (%)` = 100 * pca_variance_share[1:5],
+  `Cumulative (%)` = 100 * cumsum(pca_variance_share)[1:5],
+  check.names = FALSE
+)
+flextable::flextable(pca_variance_table) |>
+  flextable::colformat_double(j = 2:3, digits = 1) |>
+  flextable::autofit()
+```
+
+::: {.callout-note title="Interpretation" icon=false}
+
+The first component explains `r sprintf("%.1f%%", 100 * pca_variance_share[1L])` of the variation, and the second explains `r sprintf("%.1f%%", 100 * pca_variance_share[2L])`. Together they explain `r sprintf("%.1f%%", 100 * sum(pca_variance_share[1:2]))`, leaving `r sprintf("%.1f%%", 100 * (1 - sum(pca_variance_share[1:2])))` in the remaining components. The plot therefore shows only part of the variation between tumors.
+
+:::
+
+This chunk displays the same training tumors in 14 panels. Each panel highlights one cancer type in orange against all other tumors in grey, making separation and overlap easier to see without matching colors to a legend.
+
+```{r}
+#| label: fig-training-pca
+#| fig-alt: "Fourteen panels show PC1 and PC2 for the 144 training tumors. Each panel highlights one cancer type in orange against all other tumors in grey."
+#| fig-cap: "First two principal components of the training data, with one panel per cancer type. Raw expression values were centered and scaled by probe before PCA."
+#| fig-width: 12
+#| fig-height: 10.5
+
+# Repeat all tumors in grey, then highlight each panel's cancer type.
+ggplot2::ggplot() +
+  ggplot2::geom_point(data = pca_display[, c("PC1", "PC2")],
+                      ggplot2::aes(PC1, PC2), color = "#E2E2DF", size = 1.5) +
+  ggplot2::geom_point(data = pca_display, ggplot2::aes(PC1, PC2),
+                      color = "#F2652D", size = 1.8) +
+  ggplot2::scale_x_continuous(breaks = c(0, 150, 300)) +
+  ggplot2::facet_wrap(~ Cancer, ncol = 4) +
+  ggplot2::labs(
+    x = sprintf("PC1 (%.1f%%)", 100 * pca_variance_share[1L]),
+    y = sprintf("PC2 (%.1f%%)", 100 * pca_variance_share[2L])
+  ) +
+  ggplot2::theme_minimal(base_size = 11) +
+  ggplot2::theme(strip.text = ggplot2::element_text(size = 10))
+```
+
+::: {.callout-note title="Interpretation" icon=false}
+
+Leukemia tumors lie apart from most other cancer types in the upper right. CNS tumors extend along the lower edge, with 4 far to the right, suggesting distinctive expression patterns and variation within that cancer type. Lymphoma partly overlaps other groups. Breast, bladder, colorectal, lung, melanoma, pancreatic, and mesothelioma tumors overlap heavily on the left; renal, ovarian, and uterine tumors fall between these groups.
+
+The first two components capture only `r sprintf("%.1f%%", 100 * sum(pca_variance_share[1:2]))` of the variation. Cancer types that overlap here may still differ in other directions. This PCA describes all 144 training tumors without cross-validation and does not measure prediction accuracy. Predictive performance is assessed separately using the nested folds.
+
+:::
+
+
+## Model Selection and Evaluation
+
+The comparison includes six models. Ridge, LASSO, and elastic net compare different penalties for multinomial logistic regression. An all-probe linear SVM changes the classifier. A t-ranked SVM selects a number of high-scoring probes. A shrunken-centroid SVM selects probes by a score threshold. All six use the same cube-rooted, sample-standardized readings and nested folds.
+
+Five stratified outer folds provide held-out predictions for model comparison. Within each outer training set, four stratified inner folds select hyperparameters by pooled balanced accuracy. The two SVMs that select probes compute their probe scores separately within each fitting split. LASSO and elastic net select probes through their penalties. Overall accuracy is the fraction of correctly classified tumors. Balanced accuracy is mean recall across the 14 cancer types. Misclassification rate is one minus overall accuracy. Macro-F1 averages each class's harmonic mean of precision and recall, so false-positive assignments contribute alongside missed tumors. Balanced accuracy remains the tuning and selection criterion.
+
+This chunk creates five stratified outer folds and four stratified inner folds within each outer training set for the six-model comparison. It checks that every cancer type is represented in each fold and displays the tumor counts used for fitting and validation.
+
+```{r}
+#| label: define-shared-nested-folds
+#| tbl-cap: "Shared folds for all six models."
+
+# Create reproducible stratified folds.
+set.seed(511)
+make_stratified_folds <- function(cancer_type, n_folds) {
+  sample_order <- order(cancer_type, runif(length(cancer_type)))
+  fold_id <- integer(length(cancer_type))
+  fold_id[sample_order] <- rep_len(seq_len(n_folds), length(cancer_type))
+  fold_id
+}
+
+outer_fold_id <- make_stratified_folds(training_type, 5L)
+inner_fold_id <- lapply(seq_len(5L), function(outer) {
+  make_stratified_folds(training_type[outer_fold_id != outer], 4L)
+})
+
+# Check class representation in every fold.
+stopifnot(all(table(training_type, outer_fold_id) > 0))
+for (outer in seq_along(inner_fold_id)) {
+  stopifnot(all(table(training_type[outer_fold_id != outer], inner_fold_id[[outer]]) > 0))
+}
+
+
+outer_sizes <- as.integer(table(outer_fold_id))
+fold_summary <- data.frame(
+  Outer = seq_along(outer_sizes), Training = length(training_type) - outer_sizes,
+  Validation = outer_sizes,
+  InnerValidation = vapply(inner_fold_id, function(ids) {
+    paste(range(as.integer(table(ids))), collapse = " to ")
+  }, character(1L))
+)
+flextable::flextable(fold_summary) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Training = "Outer fitting tumors",
+    Validation = "Outer validation tumors", InnerValidation = "Inner validation size"
+  ) |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Each outer validation tumor is excluded from the fitting and tuning that produce its prediction. The model tables report both inner and outer balanced accuracy. Inner scores choose the settings; outer scores measure performance after that choice and are not used for tuning. Small classes still have few fitting examples, making tuning and per-class performance estimates variable.
+
+:::
+
+All six models use the same functions to calculate performance metrics and plot confusion matrices.
+
+```{r}
+#| label: define-shared-model-functions
+
+
+balanced_accuracy <- function(predicted, actual) {
+  stopifnot(length(predicted) == length(actual), all(predicted %in% types))
+  mean(tapply(predicted == actual, actual, mean))
+}
+
+add_outer_balanced <- function(result) {
+  # Score each tumor only in the outer fold that held it out.
+  stopifnot(length(result$Predicted) == length(training_type),
+            all(result$Predicted %in% types))
+  result$Settings$OuterBalanced <- vapply(result$Settings$Outer, function(outer) {
+    held_out <- outer_fold_id == outer
+    100 * balanced_accuracy(result$Predicted[held_out], training_type[held_out])
+  }, numeric(1L))
+  result
+}
+
+macro_f1 <- function(predicted, actual) {
+  cm <- table(factor(actual, levels = types), factor(predicted, levels = types))
+  # Combine precision and recall for each class, then average classes.
+  mean(2 * diag(cm) / (rowSums(cm) + colSums(cm)))
+}
+
+model_metrics <- function(predicted, actual, name) {
+  correct <- predicted == actual
+  data.frame(
+    Model = name, Correct = sprintf("%d/%d", sum(correct), length(actual)),
+    Overall = 100 * mean(correct), Balanced = 100 * balanced_accuracy(predicted, actual),
+    MacroF1 = 100 * macro_f1(predicted, actual),
+    Errors = sum(!correct), Error = 100 * mean(!correct)
+  )
+}
+
+# Outline correct classifications and label nonzero cells.
+plot_confusion <- function(predicted, actual, title) {
+  cm <- table(Actual = factor(actual, levels = types),
+              Predicted = factor(predicted, levels = types))
+  display <- display_types
+  counts <- as.data.frame(cm)
+  counts$Actual <- factor(display[match(counts$Actual, types)], levels = rev(display))
+  counts$Predicted <- factor(display[match(counts$Predicted, types)], levels = display)
+  diagonal <- counts[as.character(counts$Actual) == as.character(counts$Predicted), ]
+  maximum <- max(cm)
+  ggplot2::ggplot(counts, ggplot2::aes(Predicted, Actual, fill = Freq)) +
+    ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+    ggplot2::geom_tile(data = diagonal, fill = NA, color = "#53748d", linewidth = 0.6) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = ifelse(Freq > 0, Freq, ""), color = Freq > maximum * 0.65),
+      size = 3.5, fontface = "bold", show.legend = FALSE
+    ) +
+    ggplot2::scale_color_manual(values = c("FALSE" = "#182a3d", "TRUE" = "white")) +
+    ggplot2::scale_fill_gradient(
+      low = "#f2f5f8", high = "#164a72", limits = c(0, maximum),
+      breaks = unique(round(pretty(c(0, maximum), n = 4))), name = "Tumors"
+    ) +
+    ggplot2::coord_fixed() +
+    ggplot2::labs(
+      title = title,
+      subtitle = sprintf("%d tumors | %d correct | %d errors",
+                         sum(cm), sum(diag(cm)), sum(cm) - sum(diag(cm))),
+      x = "Predicted cancer type", y = "Actual cancer type",
+      caption = "Outlined diagonal cells are correct. Blank cells represent zero tumors."
+    ) +
+    ggplot2::theme_minimal(base_size = 10) +
+    ggplot2::theme(
+      panel.grid = ggplot2::element_blank(),
+      axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+      axis.text = ggplot2::element_text(color = "#182a3d"),
+      plot.title = ggplot2::element_text(face = "bold"),
+      plot.caption = ggplot2::element_text(hjust = 0, size = 8)
+    )
+}
+
+# Report the weakest recall with its actual sample count.
+weakest_class <- function(predicted, actual) {
+  cm <- table(factor(actual, levels = types), factor(predicted, levels = types))
+  recalls <- diag(cm) / rowSums(cm)
+  i <- which.min(recalls)
+  sprintf("%s (%d/%d correct, %.1f%% recall)", display_types[i], cm[i, i],
+          sum(cm[i, ]), 100 * recalls[i])
+}
+```
+
+### Penalized multinomial logistic regression
+
+Ridge, LASSO, and elastic net are three forms of penalized multinomial logistic regression used here to predict 14 cancer types from the prepared probe measurements. Ridge uses an L2 penalty to shrink coefficients. LASSO uses an L1 penalty that can set coefficients to zero. Elastic net combines both penalties. A probe counts as selected when its coefficient is nonzero for at least one cancer type.
+
+#### Multinomial ridge baseline
+
+This chunk defines ridge prediction and a tuning routine for models using every probe. Ridge shrinks coefficients with alpha fixed at zero. A smaller representation preserves its linear predictions and L2 penalty while reducing computation.
+
+```{r}
+#| label: define-ridge-and-all-probe-tuning
+
+
+predict_ridge <- function(fit_x, fit_y, check_x, lambdas) {
+  # Keep the training directions while preserving the ridge penalty.
+  basis <- eigen(tcrossprod(fit_x), symmetric = TRUE)
+  keep <- basis$values > max(basis$values) * 1e-12
+  directions <- basis$vectors[, keep, drop = FALSE]
+  spread <- sqrt(basis$values[keep])
+  fit_scores <- sweep(directions, 2L, spread, "*")
+  check_scores <- sweep(tcrossprod(check_x, fit_x) %*% directions, 2L, spread, "/")
+
+  fit <- glmnet::glmnet(
+    fit_scores, fit_y, family = "multinomial", alpha = 0,
+    lambda = lambdas, standardize = FALSE, type.multinomial = "ungrouped",
+    control = list(thresh = 1e-8, maxit = 1000000L)
+  )
+  stopifnot(isTRUE(all.equal(fit$lambda, lambdas)), fit$jerr == 0L)
+  prediction <- predict(fit, newx = check_scores, type = "class")
+  stopifnot(identical(dim(prediction), c(nrow(check_x), length(lambdas))))
+  prediction
+}
+
+tune_all_probes <- function(predictor, candidates, prefer_larger) {
+  choices <- vector("list", length(inner_fold_id))
+  outer_predictions <- rep(NA_character_, length(training_type))
+  for (outer in seq_along(inner_fold_id)) {
+    rows <- which(outer_fold_id != outer)
+    inner_ids <- inner_fold_id[[outer]]
+    predictions <- matrix(NA_character_, length(rows), length(candidates))
+
+    # Choose settings from inner validation predictions.
+    for (inner in sort(unique(inner_ids))) {
+      holdout <- inner_ids == inner
+      predictions[holdout, ] <- predictor(
+        x_train_svm[rows[!holdout], , drop = FALSE], training_type[rows[!holdout]],
+        x_train_svm[rows[holdout], , drop = FALSE], candidates
+      )
+    }
+    stopifnot(all(predictions %in% types))
+    scores <- apply(predictions, 2L, balanced_accuracy, actual = training_type[rows])
+    preference <- if (prefer_larger) -candidates else candidates
+    best <- order(-round(scores, 12), preference)[1L]
+    choices[[outer]] <- data.frame(
+      Outer = outer, Setting = candidates[best], Probes = ncol(x_train_svm),
+      Balanced = 100 * scores[best]
+    )
+
+    # Refit on the outer training set and predict its holdout.
+    held_out <- outer_fold_id == outer
+    refit_candidates <- if (prefer_larger) candidates[candidates >= candidates[best]] else candidates[best]
+    fitted_predictions <- predictor(
+      x_train_svm[!held_out, , drop = FALSE], training_type[!held_out],
+      x_train_svm[held_out, , drop = FALSE], refit_candidates
+    )
+    column <- if (prefer_larger) match(candidates[best], refit_candidates) else 1L
+    outer_predictions[held_out] <- fitted_predictions[, column]
+  }
+  list(Predicted = outer_predictions, Settings = do.call(rbind, choices))
+}
+```
+
+This chunk tries 41 ridge penalties from 1,000 to 0.0001 and chooses lambda separately for each outer round. Ties favor stronger shrinkage. The table shows selected penalties, inner validation balanced accuracy, and balanced accuracy on each outer validation fold.
+
+```{r}
+#| label: tbl-ridge-baseline
+#| tbl-cap: "Ridge baseline tuning by outer fold."
+
+ridge_lambdas <- 10^seq(3, -4, length.out = 41L)
+ridge_result <- add_outer_balanced(tune_all_probes(predict_ridge, ridge_lambdas, prefer_larger = TRUE))
+flextable::flextable(ridge_result$Settings) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Setting = "Chosen lambda", Probes = "Probes used",
+    Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy"
+  ) |>
+  flextable::set_formatter(Setting = function(x) formatC(x, digits = 4, format = "g")) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Ridge penalties range from `r formatC(min(ridge_result$Settings$Setting), digits = 4, format = "g")` to `r formatC(max(ridge_result$Settings$Setting), digits = 4, format = "g")`. The input includes all 16,063 probes. The inner scores select settings, while the outer predictions supply the model comparison. Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(ridge_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(ridge_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk plots the ridge baseline's 144 outer-fold predictions. Rows are actual cancer types, columns are predictions, and outlined cells show correct classifications.
+
+```{r}
+#| label: fig-ridge-confusion
+#| fig-alt: "Ridge outer-fold confusion matrix with 114 correct predictions and 30 errors across 144 tumors."
+#| fig-cap: "Ridge baseline confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(ridge_result$Predicted, training_type, model_names[1L])
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Ridge correctly classifies `r sum(ridge_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(ridge_result$Predicted, training_type)`.
+
+:::
+
+#### Shared checks for LASSO and elastic net {.unnumbered .unlisted}
+
+LASSO and elastic net are tuned separately on the same folds. Each fit uses the original 16,063 probe coordinates, with no extra standardization in `glmnet`. Each model’s inner cross-validation selects its penalty settings, then its outer refit predicts the tumors held out for that round.
+
+```{r}
+#| label: define-penalized-tuning
+
+fit_penalized_path <- function(x, y, alpha, lambda) {
+  previous <- glmnet::glmnet.control()
+  on.exit(do.call(glmnet::glmnet.control, previous), add = TRUE)
+  glmnet::glmnet.control(fdev = 0, devmax = 1)
+  fit <- withCallingHandlers(
+    glmnet::glmnet(x, y, family = "multinomial", alpha = alpha, lambda = lambda,
+                  standardize = FALSE, type.multinomial = "ungrouped",
+                  control = list(thresh = 1e-7, maxit = 1000000L)),
+    warning = function(w) {
+      if (!grepl("one multinomial or binomial class has fewer than 8",
+                 conditionMessage(w), fixed = TRUE)) stop(w)
+      invokeRestart("muffleWarning")
+    }
+  )
+  stopifnot(fit$jerr == 0L, isTRUE(all.equal(fit$lambda, lambda, tolerance = 1e-12)))
+  fit
+}
+
+# Pool inner validation predictions before averaging recall across cancer types.
+tune_penalized <- function(x, y, folds, alphas, lambdas, workers = 1L) {
+  tune_alpha <- function(alpha) {
+    predicted <- matrix(NA_character_, nrow(x), length(lambdas))
+    for (fold in sort(unique(folds))) {
+      held <- folds == fold
+      fit <- fit_penalized_path(x[!held, , drop = FALSE], y[!held], alpha, lambdas)
+      predicted[held, ] <- predict(fit, newx = x[held, , drop = FALSE], type = "class")
+    }
+    stopifnot(all(predicted %in% levels(y)))
+    data.frame(Alpha = alpha, Lambda = lambdas,
+               Balanced = 100 * apply(predicted, 2L, balanced_accuracy, actual = y),
+               Overall = 100 * colMeans(predicted == y))
+  }
+  results <- parallel::mclapply(alphas, tune_alpha, mc.cores = workers,
+                                mc.preschedule = FALSE, mc.set.seed = FALSE)
+  stopifnot(!any(vapply(results, inherits, logical(1L), "try-error")))
+  scores <- do.call(rbind, results)
+  chosen <- scores[order(-round(scores$Balanced, 10L), -scores$Lambda, -scores$Alpha)[1L], ]
+  stopifnot(!chosen$Lambda %in% range(lambdas))
+  chosen
+}
+
+penalized_active_probes <- function(fit, lambda, probe_names) {
+  active <- vapply(coef(fit, s = lambda), function(b) as.numeric(b[-1L, 1L]) != 0,
+                   logical(length(probe_names)))
+  probe_names[rowSums(active) > 0L]
+}
+
+run_penalized_cv <- function(x, y, outer, inner, config, workers) {
+  models <- list(LASSO = list(alpha = 1, lambda = config$lasso_lambda),
+                 "Elastic net" = list(alpha = config$elastic_alpha,
+                                      lambda = config$elastic_lambda))
+  fit_outer_round <- function(o) {
+    fitting <- outer != o
+    x_fit <- x[fitting, , drop = FALSE]
+    y_fit <- y[fitting]
+    # Choose settings without using the outer holdout.
+    choices <- lapply(models, function(spec) {
+      tune_penalized(x_fit, y_fit, inner[[o]], spec$alpha, spec$lambda)
+    })
+    refits <- lapply(names(models), function(name) {
+      setting <- choices[[name]]
+      grid <- models[[name]]$lambda
+      fit <- fit_penalized_path(x_fit, y_fit, setting$Alpha, grid[grid >= setting$Lambda])
+      list(probes = length(penalized_active_probes(fit, setting$Lambda, colnames(x))),
+           predictions = as.character(predict(fit, newx = x[!fitting, , drop = FALSE],
+                                               s = setting$Lambda, type = "class")))
+    })
+    rows <- do.call(rbind, lapply(names(models), function(name) {
+      setting <- choices[[name]]
+      data.frame(Model = name, Outer = o, Alpha = setting$Alpha, Lambda = setting$Lambda,
+                 InnerBalanced = setting$Balanced, SelectedProbes = refits[[match(name, names(models))]]$probes,
+                 LambdaAtGridEdge = FALSE)
+    }))
+    list(chosen = rows, predicted = lapply(refits, `[[`, "predictions"))
+  }
+  results <- parallel::mclapply(sort(unique(outer)), fit_outer_round, mc.cores = workers,
+                                mc.preschedule = FALSE, mc.set.seed = FALSE)
+  stopifnot(!any(vapply(results, inherits, logical(1L), "try-error")))
+  predictions <- data.frame(Sample = rownames(x), Cancer = y, Outer = outer,
+                            row.names = rownames(x))
+  for (name in names(models)) predictions[[name]] <- rep(NA_character_, nrow(x))
+  for (o in seq_along(results)) {
+    for (i in seq_along(models)) predictions[[names(models)[i]]][outer == o] <- results[[o]]$predicted[[i]]
+  }
+  stopifnot(all(unlist(predictions[names(models)]) %in% levels(y)))
+  list(config = config, chosen = do.call(rbind, lapply(results, `[[`, "chosen")),
+       predictions = predictions)
+}
+
+# R runs serially on Windows and may fork three independent workers on Unix.
+requested_workers <- as.integer(params$tuning_workers)
+stopifnot(length(requested_workers) == 1L, !is.na(requested_workers), requested_workers >= 1L)
+tuning_workers <- if (.Platform$OS.type == "windows") 1L else min(requested_workers, 5L)
+```
+
+```{r}
+#| label: fit-penalized-outer-cv-models
+
+penalized_config <- list(
+  lasso_lambda = 10^seq(2, -4, length.out = 300L),
+  elastic_lambda = 10^seq(2, -4, length.out = 100L),
+  elastic_alpha = c(0.01, 0.025, 0.05, 0.075, seq(0.1, 0.9, by = 0.1))
+)
+penalized_cv <- run_penalized_cv(x_train_svm, training_type, outer_fold_id,
+                                 inner_fold_id, penalized_config, tuning_workers)
+penalized_predictions <- penalized_cv$predictions
+stopifnot(identical(penalized_predictions$Sample, rownames(x_train_svm)),
+          identical(unname(as.character(penalized_predictions$Cancer)),
+                    unname(as.character(training_type))),
+          identical(penalized_predictions$Outer, outer_fold_id))
+
+make_penalized_result <- function(label) {
+  selected <- penalized_cv$chosen[penalized_cv$chosen$Model == label, ]
+  selected <- selected[order(selected$Outer), ]
+  predicted <- as.character(penalized_predictions[[label]])
+  stopifnot(identical(selected$Outer, seq_len(5L)),
+            length(predicted) == length(training_type),
+            all(predicted %in% types))
+  list(
+    Predicted = predicted,
+    Settings = data.frame(Outer = selected$Outer, Alpha = selected$Alpha,
+                           Lambda = selected$Lambda, Probes = selected$SelectedProbes,
+                           Balanced = selected$InnerBalanced)
+  )
+}
+```
+
+Within each fitting split, a probe is retained if at least one class coefficient is nonzero. Settings maximize pooled inner balanced accuracy. Ties favor a larger lambda, then a larger alpha. The code checks convergence and uses each chosen setting to refit on the outer training tumors before predicting that round’s holdout.
+
+#### LASSO-penalized multinomial logistic regression
+
+LASSO fixes alpha at 1. The inner folds compare 300 logarithmically spaced lambda values from 100 to 0.0001. Stronger penalties can remove more probes by setting their coefficients to zero. This chunk reports each outer round's chosen lambda, inner balanced accuracy, and retained probe count from its outer refit.
+
+```{r}
+#| label: tbl-lasso-cube-tuning
+#| tbl-cap: "LASSO tuning and selected probes by outer fold."
+
+lasso_result <- add_outer_balanced(make_penalized_result("LASSO"))
+
+stopifnot(length(penalized_config$lasso_lambda) == 300L,
+          all(lasso_result$Settings$Alpha == 1))
+flextable::flextable(lasso_result$Settings[, c("Outer", "Lambda", "Probes", "Balanced", "OuterBalanced")]) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Lambda = "Chosen lambda", Probes = "Probes retained",
+    Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy"
+  ) |>
+  flextable::set_formatter(Lambda = function(x) formatC(x, digits = 4, format = "g")) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The selected lambda values range from `r formatC(min(lasso_result$Settings$Lambda), digits = 4, format = "g")` to `r formatC(max(lasso_result$Settings$Lambda), digits = 4, format = "g")`. The outer refits retain `r min(lasso_result$Settings$Probes)` to `r max(lasso_result$Settings$Probes)` probes. These probe sets differ across fitting samples; none is a final fit on all 144 tumors. Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(lasso_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(lasso_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk plots LASSO's 144 outer predictions with the same confusion-matrix format as the other models. Each tumor was excluded from the tuning and fitting that produced its prediction.
+
+```{r}
+#| label: fig-lasso-cube-confusion
+#| fig-alt: "Multinomial LASSO outer-fold confusion matrix with 115 correct predictions and 29 errors across 144 tumors."
+#| fig-cap: "Multinomial LASSO confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(lasso_result$Predicted, training_type, "Multinomial LASSO")
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+LASSO correctly classifies `r sum(lasso_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(lasso_result$Predicted, training_type)`. The small retained probe sets are predictive features from these fitting samples and require independent validation before biological interpretation.
+
+:::
+
+#### Elastic-net multinomial logistic regression
+
+Elastic net tunes alpha and lambda together. Alpha controls the mixture of LASSO and ridge penalties, and lambda controls the total penalty strength. The 13 alpha values are `r paste(penalized_config$elastic_alpha, collapse = ", ")`. Each alpha is paired with 100 logarithmically spaced lambda values from 100 to 0.0001, giving 1,300 candidate pairs per outer training portion.
+
+This chunk shows each outer round's chosen pair and retained probe count. The settings are chosen by inner balanced accuracy using the same folds as the other models.
+
+```{r}
+#| label: tbl-elastic-net-cube-tuning
+#| tbl-cap: "Elastic-net tuning and selected probes by outer fold."
+
+elastic_net_result <- add_outer_balanced(make_penalized_result("Elastic net"))
+
+stopifnot(length(penalized_config$elastic_alpha) == 13L,
+          length(penalized_config$elastic_lambda) == 100L)
+flextable::flextable(elastic_net_result$Settings) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Alpha = "Chosen alpha", Lambda = "Chosen lambda",
+    Probes = "Probes retained", Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy"
+  ) |>
+  flextable::colformat_double(j = "Alpha", digits = 3) |>
+  flextable::set_formatter(Lambda = function(x) formatC(x, digits = 4, format = "g")) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Chosen alpha values range from `r min(elastic_net_result$Settings$Alpha)` to `r max(elastic_net_result$Settings$Alpha)`. The outer refits retain `r format(min(elastic_net_result$Settings$Probes), big.mark = ",", trim = TRUE)` to `r format(max(elastic_net_result$Settings$Probes), big.mark = ",", trim = TRUE)` probes. Elastic net retains more probes than LASSO in this experiment, while allowing correlated probes to contribute together. These are the best settings on the tested grids, not a guarantee of a global optimum. Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(elastic_net_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(elastic_net_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk plots elastic net's outer predictions. The same row and column order allows comparison of its class-specific mistakes with the other matrices.
+
+```{r}
+#| label: fig-elastic-net-cube-confusion
+#| fig-alt: "Multinomial elastic-net outer-fold confusion matrix with 125 correct predictions and 19 errors across 144 tumors."
+#| fig-cap: "Multinomial elastic-net confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(elastic_net_result$Predicted, training_type, "Multinomial elastic net")
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Elastic net correctly classifies `r sum(elastic_net_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(elastic_net_result$Predicted, training_type)`. The pooled score should be read alongside the per-cancer recalls because performance is not uniform across cancer types.
+
+:::
+
+### All-probe linear SVM
+
+All three linear SVMs use this function to fit one classifier per cancer type and predict the type with the highest decision score.
+
+```{r}
+#| label: define-linear-svm-prediction
+
+predict_linear_svm <- function(fit_x, fit_y, check_x, costs) {
+  # Use a smaller representation of the linear kernel.
+  basis <- eigen(tcrossprod(fit_x), symmetric = TRUE)
+  keep <- basis$values > max(basis$values) * 1e-12
+  directions <- basis$vectors[, keep, drop = FALSE]
+  spread <- sqrt(basis$values[keep])
+  fit_scores <- sweep(directions, 2L, spread, "*")
+  check_scores <- sweep(tcrossprod(check_x, fit_x) %*% directions, 2L, spread, "/")
+  cancer_types <- levels(fit_y)
+  vapply(costs, function(cost) {
+    # Fit one linear SVM per cancer type.
+    margins <- lapply(cancer_types, function(cancer) {
+      binary_y <- factor(ifelse(fit_y == cancer, "target", "rest"))
+      model <- e1071::svm(
+        x = fit_scores, y = binary_y, kernel = "linear",
+        cost = cost, scale = FALSE, fitted = FALSE
+      )
+      prediction <- predict(model, check_scores, decision.values = TRUE)
+      score <- attr(prediction, "decision.values")
+      direction <- if (colnames(score)[1L] == "target/rest") 1 else -1
+      direction * as.numeric(score)
+    })
+    cancer_types[max.col(do.call(cbind, margins), ties.method = "first")]
+  }, character(nrow(check_x)))
+}
+```
+
+This chunk tunes C for a one-versus-rest SVM using all probes. It uses the same seven C values and folds as the selection pipelines to assess the contribution of probe selection.
+
+```{r}
+#| label: tbl-all-probe-svm
+#| tbl-cap: "All-probe SVM tuning by outer fold."
+
+svm_costs <- 10^seq(-5, 1)
+all_svm_result <- add_outer_balanced(tune_all_probes(predict_linear_svm, svm_costs, prefer_larger = FALSE))
+flextable::flextable(all_svm_result$Settings) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Setting = "Chosen C", Probes = "Probes used",
+    Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy"
+  ) |>
+  flextable::colformat_double(j = "Setting", digits = 5) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+All five outer rounds selected C = `r unique(all_svm_result$Settings$Setting)`. A smaller C gives more regularization, while a larger C penalizes margin violations more strongly. Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(all_svm_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(all_svm_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk displays the all-probe SVM's outer-fold confusion matrix, showing which cancer types it confuses.
+
+```{r}
+#| label: fig-all-probe-svm-confusion
+#| fig-alt: "All-probe SVM outer-fold confusion matrix with 119 correct predictions and 25 errors across 144 tumors."
+#| fig-cap: "All-probe linear SVM confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(all_svm_result$Predicted, training_type, model_names[2L])
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The all-probe SVM correctly classifies `r sum(all_svm_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(all_svm_result$Predicted, training_type)`.
+
+:::
+
+### Modified t-statistic selection with linear SVM
+
+This SVM ranks probes by their largest absolute modified class t-score and retains a fixed number of the highest-ranked probes for each candidate setting. The inner folds compare six probe counts and seven C values. Ties favor fewer probes, then a smaller C.
+
+```{r}
+#| label: tbl-t-ranked-svm
+#| tbl-cap: "t-ranked SVM tuning by outer fold."
+
+rank_probes_t <- function(x, y) {
+  # Find class means and pooled within-class variation.
+  group <- as.integer(droplevels(y))
+  counts <- tabulate(group)
+  centers <- rowsum(x, group, reorder = TRUE) / counts
+  centered <- sweep(centers, 2L, colMeans(x), "-")
+  residuals <- x - centers[group, , drop = FALSE]
+  pooled_sd <- sqrt(colSums(residuals^2) / (nrow(x) - length(counts)))
+
+  # Rank by the largest absolute class t-statistic.
+  class_scale <- sqrt(1 / counts - 1 / nrow(x))
+  probe_scale <- pooled_sd + median(pooled_sd)
+  t_stat <- centered / outer(class_scale, probe_scale)
+  magnitude <- apply(abs(t_stat), 2L, max)
+  ranked <- order(magnitude, decreasing = TRUE, na.last = NA)
+  data.frame(probe = ranked, t_statistic = magnitude[ranked])
+}
+
+# Set the probe counts and penalties to try.
+svm_k <- c(100L, 500L, 1000L, 2000L, 4000L, 8000L)
+svm_costs <- 10^seq(-5, 1)
+svm_grid <- expand.grid(C = svm_costs, k = svm_k)
+
+predict_inner_candidates <- function(fit_rows, check_rows) {
+  fit_x <- x_train_svm[fit_rows, , drop = FALSE]
+  fit_y <- training_type[fit_rows]
+
+  # Rank probes using the inner fitting tumors.
+  ranked <- rank_probes_t(fit_x, fit_y)$probe
+  stopifnot(length(ranked) >= max(svm_k))
+
+  do.call(cbind, lapply(svm_k, function(k) {
+    probes <- head(ranked, k)
+    predict_linear_svm(
+      fit_x[, probes, drop = FALSE], fit_y,
+      x_train_svm[check_rows, probes, drop = FALSE], svm_costs
+    )
+  }))
+}
+
+svm_tuning <- do.call(rbind, lapply(seq_along(inner_fold_id), function(outer) {
+  rows <- which(outer_fold_id != outer)
+  inner_ids <- inner_fold_id[[outer]]
+  actual <- training_type[rows]
+  predictions <- matrix(NA_character_, length(rows), nrow(svm_grid))
+
+  # Predict each inner holdout for every candidate.
+  for (inner in sort(unique(inner_ids))) {
+    holdout <- inner_ids == inner
+    predictions[holdout, ] <- predict_inner_candidates(rows[!holdout], rows[holdout])
+  }
+
+  # Select the highest balanced accuracy.
+  stopifnot(all(predictions %in% types))
+  balanced <- apply(predictions, 2L, function(predicted) {
+    mean(tapply(predicted == actual, actual, mean))
+  })
+  best <- order(
+    -round(balanced, 12), svm_grid$k, svm_grid$C
+  )[1L]
+
+  data.frame(Outer = outer, svm_grid[best, ], Balanced = 100 * balanced[best],
+             row.names = NULL)
+}))
+
+
+# Save one held-out prediction per tumor.
+svm_outer_predictions <- rep(NA_character_, length(training_type))
+
+for (outer in seq_along(inner_fold_id)) {
+  held_out <- outer_fold_id == outer
+  fit_x <- x_train_svm[!held_out, , drop = FALSE]
+  fit_y <- training_type[!held_out]
+  settings <- svm_tuning[svm_tuning$Outer == outer, ]
+  stopifnot(nrow(settings) == 1L)
+
+  # Rerank probes on the outer training tumors.
+  ranked <- rank_probes_t(fit_x, fit_y)$probe
+  stopifnot(length(ranked) >= settings$k)
+  selected <- head(ranked, settings$k)
+
+  svm_outer_predictions[held_out] <- as.character(predict_linear_svm(
+    fit_x[, selected, drop = FALSE], fit_y,
+    x_train_svm[held_out, selected, drop = FALSE], settings$C
+  ))
+}
+
+
+t_result <- add_outer_balanced(list(Predicted = svm_outer_predictions, Settings = svm_tuning))
+flextable::flextable(t_result$Settings) |>
+  flextable::set_header_labels(Outer = "Outer fold", k = "Chosen probe count",
+                               C = "Chosen C", Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy") |>
+  flextable::colformat_double(j = "C", digits = 5) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Chosen counts range from `r min(t_result$Settings$k)` to `r max(t_result$Settings$k)` probes. Modified scores compare class means with the overall mean, stabilized by pooled within-class variation plus its median. This multiclass ranking is based on the shrunken-centroid scores. [Tibshirani et al., 2002](https://pmc.ncbi.nlm.nih.gov/articles/PMC124443/) Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(t_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(t_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk displays the t-ranked SVM's outer-fold predictions. The matrix shows how selecting a tuned number of probes affects the errors.
+
+```{r}
+#| label: fig-t-ranked-svm-confusion
+#| fig-alt: "t-ranked SVM outer-fold confusion matrix with 124 correct predictions and 20 errors across 144 tumors."
+#| fig-cap: "t-ranked linear SVM confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(t_result$Predicted, training_type, model_names[3L])
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The t-ranked SVM correctly classifies `r sum(t_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(t_result$Predicted, training_type)`.
+
+:::
+
+### Shrunken-centroid selection with linear SVM
+
+The shrunken-centroid SVM uses the same probe scores as the t-ranked SVM. It keeps every probe whose score exceeds the chosen cutoff, so the number retained can vary across fitting samples.
+
+```{r}
+#| label: define-shrunken-centroid-ranking
+
+rank_centroid_probes <- function(x, y) {
+  # Find class means and pooled within-class variation.
+  group <- as.integer(droplevels(y))
+  counts <- tabulate(group)
+  centers <- rowsum(x, group, reorder = TRUE) / counts
+  centered <- sweep(centers, 2L, colMeans(x), "-")
+  residuals <- x - centers[group, , drop = FALSE]
+  pooled_sd <- sqrt(colSums(residuals^2) / (nrow(x) - length(counts)))
+
+  # Find each probe's largest absolute class score.
+  class_scale <- sqrt(1 / counts - 1 / nrow(x))
+  probe_scale <- pooled_sd + median(pooled_sd)
+  t_stat <- centered / outer(class_scale, probe_scale)
+  magnitude <- apply(abs(t_stat), 2L, max)
+  ranked <- order(magnitude, decreasing = TRUE, na.last = NA)
+  data.frame(probe = ranked, score = magnitude[ranked])
+}
+```
+
+The inner folds compare 19 thresholds and seven C values. Ties favor a larger threshold, then a smaller C.
+
+```{r}
+#| label: tbl-shrunken-centroid-svm
+#| tbl-cap: "Shrunken-centroid SVM tuning by outer fold."
+
+# Try a grid of thresholds and SVM penalties.
+svm_deltas <- seq(0.5, 5, by = 0.25)
+svm_costs <- 10^seq(-5, 1)
+svm_grid <- expand.grid(C = svm_costs, Delta = svm_deltas)
+
+predict_inner_candidates <- function(fit_rows, check_rows) {
+  fit_x <- x_train_svm[fit_rows, , drop = FALSE]
+  fit_y <- training_type[fit_rows]
+  ranked <- rank_centroid_probes(fit_x, fit_y)
+  kept <- vapply(svm_deltas, function(delta) {
+    sum(ranked$score > delta)
+  }, integer(1L))
+  candidate_counts <- rep(kept, each = length(svm_costs))
+  predictions <- matrix(NA_character_, length(check_rows), nrow(svm_grid))
+
+  # Reuse predictions when thresholds select the same probes.
+  for (count in unique(kept[kept > 0L])) {
+    probes <- head(ranked$probe, count)
+    scores <- predict_linear_svm(
+      fit_x[, probes, drop = FALSE], fit_y,
+      x_train_svm[check_rows, probes, drop = FALSE], svm_costs
+    )
+    candidates <- which(candidate_counts == count)
+    predictions[, candidates] <- scores[, match(svm_grid$C[candidates], svm_costs)]
+  }
+  predictions
+}
+
+svm_tuning <- do.call(rbind, lapply(seq_along(inner_fold_id), function(outer) {
+  rows <- which(outer_fold_id != outer)
+  inner_ids <- inner_fold_id[[outer]]
+  actual <- training_type[rows]
+  predictions <- matrix(NA_character_, length(rows), nrow(svm_grid))
+
+  # Predict each inner holdout for every candidate.
+  for (inner in sort(unique(inner_ids))) {
+    holdout <- inner_ids == inner
+    predictions[holdout, ] <- predict_inner_candidates(rows[!holdout], rows[holdout])
+  }
+
+  # Score pairs that produced all inner predictions.
+  eligible <- which(colSums(is.na(predictions)) == 0L)
+  stopifnot(length(eligible) > 0L, all(predictions[, eligible] %in% types))
+  balanced <- apply(predictions[, eligible, drop = FALSE], 2L, function(predicted) {
+    mean(tapply(predicted == actual, actual, mean))
+  })
+  best <- order(
+    -round(balanced, 12), -svm_grid$Delta[eligible], svm_grid$C[eligible]
+  )[1L]
+
+  data.frame(Outer = outer, svm_grid[eligible[best], ],
+             Balanced = 100 * balanced[best], row.names = NULL)
+}))
+
+# Save one held-out prediction per tumor.
+svm_outer_predictions <- rep(NA_character_, length(training_type))
+svm_tuning$Probes <- NA_integer_
+
+for (outer in seq_along(inner_fold_id)) {
+  held_out <- outer_fold_id == outer
+  fit_x <- x_train_svm[!held_out, , drop = FALSE]
+  fit_y <- training_type[!held_out]
+  settings <- svm_tuning[svm_tuning$Outer == outer, ]
+  stopifnot(nrow(settings) == 1L)
+
+  # Apply the chosen threshold to the outer training tumors.
+  ranked <- rank_centroid_probes(fit_x, fit_y)
+  selected <- ranked$probe[ranked$score > settings$Delta]
+  stopifnot(length(selected) > 0L)
+  svm_tuning$Probes[svm_tuning$Outer == outer] <- length(selected)
+
+  svm_outer_predictions[held_out] <- as.character(predict_linear_svm(
+    fit_x[, selected, drop = FALSE], fit_y,
+    x_train_svm[held_out, selected, drop = FALSE], settings$C
+  ))
+}
+
+
+centroid_result <- add_outer_balanced(list(Predicted = svm_outer_predictions, Settings = svm_tuning))
+flextable::flextable(centroid_result$Settings[, c("Outer", "Delta", "C", "Probes", "Balanced", "OuterBalanced")]) |>
+  flextable::set_header_labels(
+    Outer = "Outer fold", Delta = "Chosen threshold", C = "Chosen C",
+    Probes = "Probes retained", Balanced = "Inner balanced accuracy", OuterBalanced = "Outer balanced accuracy"
+  ) |>
+  flextable::colformat_double(j = "Delta", digits = 2) |>
+  flextable::colformat_double(j = "C", digits = 5) |>
+  flextable::colformat_double(j = c("Balanced", "OuterBalanced"), digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Outer refits retain `r min(centroid_result$Settings$Probes)` to `r max(centroid_result$Settings$Probes)` probes. The threshold determines how large a class difference must be, so probe counts can vary with the fitting tumors. The SVM uses the selected probes' continuous standardized readings. Outer-fold balanced accuracy ranges from `r sprintf("%.1f%%", min(centroid_result$Settings$OuterBalanced))` to `r sprintf("%.1f%%", max(centroid_result$Settings$OuterBalanced))`.
+
+:::
+
+This chunk plots the selected pipeline's outer-fold confusion matrix. Its settings were chosen independently of each outer validation group.
+
+```{r}
+#| label: fig-centroid-svm-confusion
+#| fig-alt: "Shrunken-centroid SVM outer-fold confusion matrix with 125 correct predictions and 19 errors across 144 tumors."
+#| fig-cap: "Shrunken-centroid linear SVM confusion matrix from outer cross-validation."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(centroid_result$Predicted, training_type, model_names[4L])
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The shrunken-centroid SVM correctly classifies `r sum(centroid_result$Predicted == training_type)` of 144 tumors. Its lowest per-class recall is `r weakest_class(centroid_result$Predicted, training_type)`.
+
+:::
+
+### Comparison and final model selection
+
+This chunk compares all six sets of outer-fold predictions on the same 144 tumors. Overall accuracy counts tumors equally, and balanced accuracy counts cancer types equally. Probe counts describe each outer refit, including the probes with at least one nonzero coefficient for LASSO and elastic net.
+
+```{r}
+#| label: tbl-model-comparison
+#| tbl-cap: "Six-model comparison using outer cross-validation."
+
+cv_predictions <- list(ridge_result$Predicted, all_svm_result$Predicted,
+                        t_result$Predicted, centroid_result$Predicted,
+                        lasso_result$Predicted, elastic_net_result$Predicted)
+names(cv_predictions) <- c(model_names, "Multinomial LASSO", "Multinomial elastic net")
+cv_comparison <- do.call(rbind, lapply(names(cv_predictions), function(name) {
+  model_metrics(cv_predictions[[name]], training_type, name)
+}))
+probe_counts <- list(rep(ncol(x_train_svm), 5L), rep(ncol(x_train_svm), 5L),
+                     t_result$Settings$k, centroid_result$Settings$Probes,
+                     lasso_result$Settings$Probes, elastic_net_result$Settings$Probes)
+cv_comparison$Probes <- vapply(probe_counts, function(counts) {
+  paste(format(unique(range(counts)), big.mark = ",", trim = TRUE), collapse = " to ")
+}, character(1L))
+
+# Keep model names in the order used by the later summaries.
+stopifnot(identical(cv_comparison$Model[seq_len(4L)], model_names))
+comparison_order <- c(model_names[1L], "Multinomial LASSO", "Multinomial elastic net",
+                       model_names[-1L])
+comparison_table <- cv_comparison[match(comparison_order, cv_comparison$Model), ]
+flextable::flextable(comparison_table[, c("Model", "Probes", "Correct", "Balanced", "Overall", "MacroF1", "Errors", "Error")]) |>
+  flextable::set_header_labels(
+    Probes = "Probes per outer refit", Overall = "Overall accuracy",
+    Balanced = "Balanced accuracy", MacroF1 = "Macro-F1", Error = "Error rate"
+  ) |>
+  flextable::colformat_double(j = c("Overall", "Balanced", "MacroF1", "Error"), digits = 1, suffix = "%") |>
+  flextable::fontsize(size = 9, part = "all") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+- **Tie between elastic net and shrunken-centroid SVM:** both achieve `r sprintf("%.1f%%", cv_comparison$Balanced[4L])` pooled outer-CV balanced accuracy and `r sprintf("%.1f%%", cv_comparison$Overall[4L])` overall accuracy, with `r sum(centroid_result$Predicted == training_type)` of 144 tumors correct. Their macro-F1 scores are `r sprintf("%.1f%%", cv_comparison$MacroF1[6L])` for elastic net and `r sprintf("%.1f%%", cv_comparison$MacroF1[4L])` for the SVM. Their per-cancer errors differ, so equal accuracy does not mean they make the same mistakes or will perform equally on new data.
+
+LASSO attains `r sprintf("%.1f%%", cv_comparison$Balanced[5L])` balanced accuracy while retaining far fewer probes. The shrunken-centroid SVM's balanced-accuracy difference from ridge is `r sprintf("%+.1f", cv_comparison$Balanced[4L] - cv_comparison$Balanced[1L])` percentage points, and its difference from the all-probe SVM is `r sprintf("%+.1f", cv_comparison$Balanced[4L] - cv_comparison$Balanced[2L])` points. Its advantage over the t-ranked SVM is `r sprintf("%.1f", cv_comparison$Balanced[4L] - cv_comparison$Balanced[3L])` points and `r sum(centroid_result$Predicted == training_type) - sum(t_result$Predicted == training_type)` additional correct tumor. These point estimates from one nested-CV partition do not establish statistically reliable superiority.
+
+The shrunken-centroid SVM and elastic net tied on outer cross-validation balanced accuracy. The tie-breaker favors the model that retains fewer probes when refit on the full training set. Both models are evaluated on the same held-out tumors.
+
+:::
+
+This chunk compares per-cancer recall across all six models. Counts alongside percentages show how individual mistakes affect each class.
+
+```{r}
+#| label: tbl-cv-per-cancer
+#| tbl-cap: "Per-cancer outer-CV accuracy for all six models."
+
+cv_by_cancer <- data.frame(Cancer = display_types, Tumors = as.integer(table(training_type)))
+for (name in comparison_order) {
+  hit <- cv_predictions[[name]] == training_type
+  correct_count <- as.integer(tapply(hit, training_type, sum))
+  cv_by_cancer[[name]] <- sprintf("%d/%d (%.1f%%)", correct_count,
+                                  cv_by_cancer$Tumors, 100 * correct_count / cv_by_cancer$Tumors)
+}
+flextable::flextable(cv_by_cancer) |>
+  flextable::set_header_labels(
+    Cancer = "Cancer type", `Multinomial ridge` = "Ridge",
+    `Multinomial LASSO` = "LASSO", `Multinomial elastic net` = "Elastic net",
+    `All-probe linear SVM` = "All-probe SVM", `t-ranked linear SVM` = "t-ranked SVM",
+    `Shrunken-centroid linear SVM` = "Centroid SVM"
+  ) |>
+  flextable::fontsize(size = 9, part = "all") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+For a cancer type represented by eight training tumors, one prediction changes its outer-CV recall by 12.5 percentage points. These small class counts create substantial uncertainty even when pooled model scores are similar.
+
+:::
+
+### Full-training Refits
+
+Five-fold cross-validation within the 144 training tumors selects a final setting for each finalist. Each model is then refit on all 144 tumors before the held-out evaluation.
+
+```{r}
+#| label: tbl-final-training-settings
+#| tbl-cap: "Full-training settings for the shrunken-centroid SVM."
+
+full_cv_predictions <- matrix(NA_character_, nrow(x_train_svm), nrow(svm_grid))
+for (fold in sort(unique(outer_fold_id))) {
+  held_out <- outer_fold_id == fold
+  full_cv_predictions[held_out, ] <- predict_inner_candidates(which(!held_out), which(held_out))
+}
+eligible <- which(colSums(is.na(full_cv_predictions)) == 0L)
+full_scores <- apply(full_cv_predictions[, eligible, drop = FALSE], 2L,
+                     balanced_accuracy, actual = training_type)
+best <- order(-round(full_scores, 12), -svm_grid$Delta[eligible], svm_grid$C[eligible])[1L]
+full_setting <- svm_grid[eligible[best], , drop = FALSE]
+full_ranking <- rank_centroid_probes(x_train_svm, training_type)
+full_selected <- full_ranking$probe[full_ranking$score > full_setting$Delta]
+
+classes <- types
+model <- list(threshold = full_setting$Delta, cost = full_setting$C,
+              training_tumors = nrow(x_train_svm), input_probes = colnames(x_train_svm),
+              selected_probes = colnames(x_train_svm)[full_selected])
+
+# Fit the SVM on all training tumors using its selected probes and settings.
+final_x <- x_train_svm[, full_selected, drop = FALSE]
+basis <- eigen(tcrossprod(final_x), symmetric = TRUE)
+keep <- basis$values > max(basis$values) * 1e-12
+directions <- basis$vectors[, keep, drop = FALSE]
+spread <- sqrt(basis$values[keep])
+fit_coordinates <- sweep(directions, 2L, spread, "*")
+model$projection <- sweep(
+  crossprod(final_x, directions), 2L, spread, "/"
+)
+model$models <- setNames(lapply(types, function(cancer) {
+  binary_y <- factor(ifelse(training_type == cancer, "target", "rest"))
+  e1071::svm(
+    x = fit_coordinates, y = binary_y, kernel = "linear",
+    cost = full_setting$C, scale = FALSE, fitted = FALSE
+  )
+}), types)
+stopifnot(identical(rownames(model$projection), model$selected_probes))
+
+final_training <- data.frame(
+  Tumors = model$training_tumors, Delta = model$threshold, C = model$cost,
+  Probes = length(model$selected_probes)
+)
+flextable::flextable(final_training) |>
+  flextable::set_header_labels(
+    Tumors = "Training tumors", Delta = "Centroid threshold",
+    C = "SVM cost", Probes = "Selected probes"
+  ) |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The full-training SVM uses `r length(model$selected_probes)` probes, threshold `r sprintf("%.2f", model$threshold)`, and C `r sprintf("%.2f", model$cost)`. The model is fitted on all 144 training tumors. Probe selection identifies useful predictive variables in this dataset, and biological interpretation would require annotation and independent validation.
+
+:::
+
+The elastic-net search chooses alpha and lambda on the same five training folds. The final fit uses all training tumors, and a probe is counted as selected if its coefficient is nonzero for at least one cancer type.
+
+```{r}
+#| label: fit-full-training-elastic-net
+
+elastic_setting <- tune_penalized(x_train_svm, training_type, outer_fold_id,
+                                   penalized_config$elastic_alpha, penalized_config$elastic_lambda,
+                                   tuning_workers)
+elastic_lambda_path <- penalized_config$elastic_lambda[penalized_config$elastic_lambda >= elastic_setting$Lambda]
+elastic_fit <- fit_penalized_path(x_train_svm, training_type, elastic_setting$Alpha, elastic_lambda_path)
+elastic_probes <- penalized_active_probes(elastic_fit, elastic_setting$Lambda, colnames(x_train_svm))
+```
+
+## Final Test Set Evaluation
+
+The shrunken-centroid SVM and elastic net were each fitted on all 144 training tumors using settings chosen by cross-validation within the training data. Both models were evaluated on the same 54 held-out tumors, including 46 primary and eight metastatic specimens. Metastatic specimens were scored by their recorded tissue of origin.
+
+### Shrunken-centroid linear SVM
+
+This chunk aligns test probes to the model, applies the shared preprocessing, and predicts all 54 tumors. It obtains tissue-of-origin labels for the eight metastatic specimens from their sample annotations so all tumors can be assessed across the 14 cancer types.
+
+```{r}
+#| label: predict-final-test-set
+
+
+x_test <- read_res(test_expression_path)
+actual <- read_cls(
+  test_label_path, rownames(x_test), c(classes, "Met")
+)
+metastatic <- unname(actual == "Met")
+stopifnot(
+  identical(dim(x_test), c(54L, 16063L)),
+  identical(names(actual), rownames(x_test)),
+  all(model$input_probes %in% colnames(x_test)),
+  sum(metastatic) == 8L,
+  identical(metastatic, startsWith(rownames(x_test), "Met__"))
+)
+
+# Get the primary cancer type for each metastatic tumor.
+met_ids <- rownames(x_test)[metastatic]
+stopifnot(all(grepl("^Met__[^_]+_.+$", met_ids)))
+origins <- sub("^Met__([^_]+)_.+$", "\\1", met_ids)
+stopifnot(all(origins %in% classes))
+actual[metastatic] <- origins
+
+# Check sample-wise scaling and predict with the fitted SVM.
+normalized <- standardize_svm_tumors(x_test[, model$input_probes, drop = FALSE])
+stopifnot(
+  max(abs(rowMeans(normalized))) < 1e-8,
+  max(abs(apply(normalized, 1L, sd) - 1)) < 1e-8
+)
+predicted <- predict_refit_svm(model, x_test)
+stopifnot(length(predicted) == 54L, all(predicted %in% classes))
+
+held_out_predictions <- data.frame(
+  Sample = rownames(x_test), Actual = unname(actual), Predicted = predicted,
+  Metastatic = metastatic
+)
+confusion <- table(
+  Actual = factor(actual, levels = classes),
+  Predicted = factor(predicted, levels = classes)
+)
+stopifnot(sum(confusion) == 54L, sum(diag(confusion)) == sum(actual == predicted))
+stopifnot(
+  identical(types, classes), sum(diag(confusion)) == sum(actual == predicted)
+)
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The evaluation includes 46 primary and eight metastatic tumors. Of the metastatic tumors, `r sum(predicted[metastatic] == actual[metastatic])` of eight are assigned their recorded cancer type of origin. Recovering the origin labels is an evaluation step based on the sample annotations.
+
+:::
+
+The table reports balanced accuracy, overall accuracy, macro-F1, and test error for all 54 test tumors and for the 46 primary tumors. The overall-accuracy confidence interval appears under the side-by-side comparison.
+
+```{r}
+#| label: tbl-final-test-scores
+#| tbl-cap: "Held-out performance of the shrunken-centroid SVM."
+
+score_scope <- function(scope, include) {
+  cm <- table(
+    Actual = factor(actual[include], levels = classes),
+    Predicted = factor(predicted[include], levels = classes)
+  )
+  totals <- rowSums(cm)
+  correct <- sum(diag(cm))
+  stopifnot(all(totals > 0L))
+  data.frame(
+    Scope = scope, Tumors = sum(totals),
+    Correct = sprintf("%d/%d", correct, sum(totals)),
+    Balanced = 100 * mean(diag(cm) / totals),
+    Overall = 100 * correct / sum(totals),
+    MacroF1 = 100 * macro_f1(predicted[include], actual[include]),
+    Errors = sum(totals) - correct,
+    Error = 100 * (sum(totals) - correct) / sum(totals)
+  )
+}
+scores <- rbind(
+  score_scope("All held-out tumors", rep(TRUE, length(actual))),
+  score_scope("Primary tumors", !metastatic)
+)
+scores |>
+  flextable::flextable() |>
+  flextable::set_header_labels(
+    Scope = "Evaluation group", Balanced = "Balanced accuracy",
+    Overall = "Overall accuracy", MacroF1 = "Macro-F1", Errors = "Errors", Error = "Test error"
+  ) |>
+  flextable::colformat_double(j = c("Balanced", "Overall", "MacroF1", "Error"),
+                             digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Across all 54 tumors, the model correctly classifies `r sum(actual == predicted)`, giving `r sprintf("%.1f%%", scores$Overall[1L])` overall accuracy, `r sprintf("%.1f%%", scores$Balanced[1L])` balanced accuracy, and `r sprintf("%.1f%%", scores$MacroF1[1L])` macro-F1. Test error is `r sprintf("%.1f%%", scores$Error[1L])`, or `r scores$Errors[1L]` of 54.
+
+:::
+
+This chunk shows the final SVM test confusion matrix in the same style as the six outer-CV matrices. Outlined diagonal cells show correct classifications, and other counts show which cancer types were confused.
+
+```{r}
+#| label: fig-final-test-confusion
+#| fig-alt: "Final SVM confusion matrix with 44 correct predictions and 10 errors across 54 tumors. All four breast tumors are misclassified."
+#| fig-cap: "Final held-out confusion matrix for all 54 tumors."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(predicted, actual, "Final held-out linear SVM")
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The weakest test recall is `r weakest_class(predicted, actual)`. High pooled accuracy can coexist with poor performance for an individual cancer type. Class counts should accompany percentages when interpreting these results.
+
+:::
+
+This chunk reports the tumor count, correct classifications, and exact binomial interval for every cancer type. It checks that the counts and recalls reproduce the overall and balanced accuracy. Each interval has individual 95% coverage.
+
+```{r}
+#| label: tbl-final-test-per-cancer
+#| tbl-cap: "Per-cancer accuracy across the 54 test tumors."
+
+test_by_cancer <- data.frame(
+  Cancer = display_types, Tumors = as.integer(rowSums(confusion)),
+  Correct = as.integer(diag(confusion))
+)
+test_by_cancer$Accuracy <- with(test_by_cancer, 100 * Correct / Tumors)
+test_by_cancer$Interval <- vapply(seq_len(nrow(test_by_cancer)), function(i) {
+  bounds <- stats::binom.test(
+    test_by_cancer$Correct[i], test_by_cancer$Tumors[i]
+  )$conf.int
+  sprintf("%.1f%% to %.1f%%", 100 * bounds[1L], 100 * bounds[2L])
+}, character(1L))
+stopifnot(
+  sum(test_by_cancer$Tumors) == 54L,
+  sum(test_by_cancer$Correct) == sum(actual == predicted),
+  isTRUE(all.equal(mean(test_by_cancer$Accuracy), scores$Balanced[1L]))
+)
+flextable::flextable(test_by_cancer) |>
+  flextable::set_header_labels(Cancer = "Cancer type", Accuracy = "Per-cancer accuracy",
+                               Interval = "Exact 95% interval") |>
+  flextable::colformat_double(j = "Accuracy", digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Only two to six test tumors represent each cancer type, so one error can sharply change a class percentage. The wide intervals show that 100% observed recall from a few specimens provides limited precision. Breast and pancreatic predictions are weak in this test set. The individual intervals do not provide simultaneous 95% coverage across all 14 types.
+
+:::
+
+### Elastic-net multinomial logistic regression
+
+The fitted elastic net predicts the same 54 held-out tumors using the alpha, lambda, and probe coefficients obtained from the training data.
+
+```{r}
+#| label: predict-elastic-net-held-out
+#| tbl-cap: "Frozen full-training elastic-net settings."
+
+elastic_input <- x_test[, colnames(x_train_svm), drop = FALSE]
+elastic_actual <- factor(actual, levels = types)
+elastic_predicted <- as.character(predict(elastic_fit, newx = standardize_svm_tumors(elastic_input),
+                                          s = elastic_setting$Lambda, type = "class"))
+stopifnot(length(elastic_predicted) == length(elastic_actual), all(elastic_predicted %in% types))
+elastic_confusion <- table(Actual = elastic_actual,
+                            Predicted = factor(elastic_predicted, levels = types))
+stopifnot(sum(elastic_confusion) == 54L)
+
+elastic_final_settings <- data.frame(
+  Tumors = nrow(x_train_svm), Alpha = elastic_setting$Alpha,
+  Lambda = elastic_setting$Lambda, Probes = length(elastic_probes)
+)
+flextable::flextable(elastic_final_settings) |>
+  flextable::set_header_labels(Tumors = "Training tumors", Alpha = "Chosen alpha",
+                               Lambda = "Chosen lambda", Probes = "Selected probes") |>
+  flextable::colformat_double(j = "Alpha", digits = 2) |>
+  flextable::set_formatter(Lambda = function(x) formatC(x, digits = 6, format = "g")) |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+The full-training elastic net uses `r length(elastic_probes)` probes, alpha `r sprintf("%.2f", elastic_setting$Alpha)`, and lambda `r formatC(elastic_setting$Lambda, digits = 6, format = "g")`. Its pair was selected by five-fold balanced accuracy on the 144 training tumors, using the same five stratified groups as the original comparison. The 766 probes have a nonzero coefficient for at least one cancer type. No settings or probes were changed during test evaluation.
+
+:::
+
+The elastic-net results use the same performance measures as the SVM. The table reports results for all 54 tumors and for the 46 primary tumors.
+
+```{r}
+#| label: tbl-elastic-final-test-scores
+#| tbl-cap: "Held-out performance of the frozen elastic net."
+
+elastic_score_scope <- function(scope, include) {
+  cm <- table(Actual = factor(elastic_actual[include], levels = types),
+                Predicted = factor(elastic_predicted[include], levels = types))
+  totals <- rowSums(cm)
+  correct <- sum(diag(cm))
+  stopifnot(all(totals > 0L))
+  data.frame(
+    Scope = scope, Tumors = sum(totals), Correct = sprintf("%d/%d", correct, sum(totals)),
+    Balanced = 100 * mean(diag(cm) / totals), Overall = 100 * correct / sum(totals),
+    MacroF1 = 100 * macro_f1(elastic_predicted[include], elastic_actual[include]),
+    Errors = sum(totals) - correct, Error = 100 * (sum(totals) - correct) / sum(totals)
+  )
+}
+elastic_scores <- rbind(
+  elastic_score_scope("All held-out tumors", rep(TRUE, length(elastic_actual))),
+  elastic_score_scope("Primary tumors", !metastatic)
+)
+flextable::flextable(elastic_scores) |>
+  flextable::set_header_labels(
+    Scope = "Evaluation group", Balanced = "Balanced accuracy", Overall = "Overall accuracy",
+    MacroF1 = "Macro-F1", Errors = "Errors", Error = "Test error"
+  ) |>
+  flextable::colformat_double(j = c("Balanced", "Overall", "MacroF1", "Error"),
+                             digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Across all 54 tumors, elastic net correctly classifies `r sum(elastic_actual == elastic_predicted)`, giving `r sprintf("%.1f%%", elastic_scores$Overall[1L])` overall accuracy, `r sprintf("%.1f%%", elastic_scores$Balanced[1L])` balanced accuracy, and `r sprintf("%.1f%%", elastic_scores$MacroF1[1L])` macro-F1. Test error is `r sprintf("%.1f%%", elastic_scores$Error[1L])`, or `r elastic_scores$Errors[1L]` of 54. It correctly identifies the recorded origins of `r sum(elastic_predicted[metastatic] == actual[metastatic])` of eight metastatic tumors.
+
+:::
+
+This chunk plots elastic net's held-out confusion matrix in the same style and class order as the SVM matrix.
+
+```{r}
+#| label: fig-elastic-final-test-confusion
+#| fig-alt: "Elastic-net held-out confusion matrix with 44 correct predictions and 10 errors across 54 tumors. All four breast tumors are misclassified."
+#| fig-cap: "Held-out confusion matrix for the frozen elastic net across all 54 tumors."
+#| fig-width: 11
+#| fig-height: 9
+
+plot_confusion(elastic_predicted, elastic_actual, "Held-out multinomial elastic net")
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Elastic net's weakest test recall is `r weakest_class(elastic_predicted, elastic_actual)`. It also correctly classifies only `r elastic_confusion["Renal", "Renal"]` of `r sum(elastic_confusion["Renal", ])` renal tumors. Its errors differ from the SVM's even though both models correctly classify 44 of 54 tumors.
+
+:::
+
+This chunk reports per-cancer counts, accuracy, and exact binomial intervals for elastic net. It checks that these counts reproduce its overall and balanced accuracy.
+
+```{r}
+#| label: tbl-elastic-final-test-per-cancer
+#| tbl-cap: "Per-cancer elastic-net accuracy across the 54 test tumors."
+
+elastic_by_cancer <- data.frame(
+  Cancer = display_types, Tumors = as.integer(rowSums(elastic_confusion)),
+  Correct = as.integer(diag(elastic_confusion))
+)
+elastic_by_cancer$Accuracy <- with(elastic_by_cancer, 100 * Correct / Tumors)
+elastic_by_cancer$Interval <- vapply(seq_len(nrow(elastic_by_cancer)), function(i) {
+  bounds <- stats::binom.test(elastic_by_cancer$Correct[i], elastic_by_cancer$Tumors[i])$conf.int
+  sprintf("%.1f%% to %.1f%%", 100 * bounds[1L], 100 * bounds[2L])
+}, character(1L))
+stopifnot(
+  sum(elastic_by_cancer$Tumors) == 54L,
+  sum(elastic_by_cancer$Correct) == sum(elastic_actual == elastic_predicted),
+  isTRUE(all.equal(mean(elastic_by_cancer$Accuracy), elastic_scores$Balanced[1L]))
+)
+flextable::flextable(elastic_by_cancer) |>
+  flextable::set_header_labels(Cancer = "Cancer type", Accuracy = "Per-cancer accuracy",
+                               Interval = "Exact 95% interval") |>
+  flextable::colformat_double(j = "Accuracy", digits = 1, suffix = "%") |>
+  flextable::autofit()
+```
+::: {.callout-note title="Interpretation" icon=false}
+
+Both models have `r sprintf("%.1f%%", scores$Overall[1L])` overall test accuracy. Elastic net has `r sprintf("%.1f%%", elastic_scores$Balanced[1L])` balanced accuracy compared with `r sprintf("%.1f%%", scores$Balanced[1L])` for the SVM. Their macro-F1 values are `r sprintf("%.1f%%", elastic_scores$MacroF1[1L])` and `r sprintf("%.1f%%", scores$MacroF1[1L])`, respectively. The small test sample limits how precisely these differences can be estimated. Each cancer type has only two to six test tumors, and the individual intervals do not provide simultaneous 95% coverage across all 14 types. Neither model was retuned using these test scores.
+
+:::
+
+### Comparison on the 54 Held-out Tumors
+
+```{r}
+#| label: tbl-held-out-model-comparison
+#| tbl-cap: "Held-out performance of the two finalists."
+#| echo: false
+
+percent <- function(value) sprintf("%.1f%%", value)
+test_comparison <- data.frame(
+  Measure = c("Settings", "Probes selected", "Tumors correct", "Overall accuracy",
+              "Balanced accuracy", "Macro-F1", "Metastatic tumors, origin correct",
+              "Breast tumors correct"),
+  SVM = c(sprintf("Threshold %.2f, C %.2f", model$threshold, model$cost),
+          length(model$selected_probes), scores$Correct[1L], percent(scores$Overall[1L]),
+          percent(scores$Balanced[1L]), percent(scores$MacroF1[1L]),
+          sprintf("%d/%d", sum(predicted[metastatic] == actual[metastatic]), sum(metastatic)),
+          sprintf("%d/%d", test_by_cancer$Correct[1L], test_by_cancer$Tumors[1L])),
+  Elastic = c(sprintf("Alpha %.2f, lambda %.4f", elastic_setting$Alpha, elastic_setting$Lambda),
+              length(elastic_probes), elastic_scores$Correct[1L], percent(elastic_scores$Overall[1L]),
+              percent(elastic_scores$Balanced[1L]), percent(elastic_scores$MacroF1[1L]),
+              sprintf("%d/%d", sum(elastic_predicted[metastatic] == actual[metastatic]), sum(metastatic)),
+              sprintf("%d/%d", elastic_by_cancer$Correct[1L], elastic_by_cancer$Tumors[1L]))
+)
+test_n <- length(actual)
+test_correct <- sum(predicted == actual)
+stopifnot(length(elastic_actual) == test_n,
+          sum(elastic_predicted == elastic_actual) == test_correct)
+overall_interval <- 100 * stats::binom.test(test_correct, test_n)$conf.int
+shared_interval_note <- sprintf(
+  "The exact 95%% confidence interval for both models’ overall accuracy is %.1f%% to %.1f%%.",
+  overall_interval[1L], overall_interval[2L]
+)
+flextable::flextable(test_comparison) |>
+  flextable::add_footer_lines(values = shared_interval_note) |>
+  flextable::set_header_labels(SVM = "Shrunken-centroid linear SVM", Elastic = "Multinomial elastic net") |>
+  flextable::autofit()
+```
+
+## Conclusion
+
+::: {.callout-note title="Interpretation" icon=false}
+
+The shrunken-centroid SVM is preferred under the fewer-probe tie-breaker. The full-training SVM retained `r length(model$selected_probes)` probes, compared with `r length(elastic_probes)` for elastic net. Both finalists correctly classified `r sum(predicted == actual)` of the 54 held-out tumors, for `r sprintf("%.1f%%", scores$Overall[1L])` overall accuracy. The SVM correctly assigned the tissue of origin for `r sum(predicted[metastatic] == actual[metastatic])` of eight metastatic tumors, compared with `r sum(elastic_predicted[metastatic] == actual[metastatic])` for elastic net. Balanced accuracy was `r sprintf("%.1f%%", scores$Balanced[1L])` for SVM and `r sprintf("%.1f%%", elastic_scores$Balanced[1L])` for elastic net. Both models misclassified all four breast tumors in the test set.
+
+The original study reported 78% overall accuracy on its 54 test tumors. The present result is descriptively higher, but preprocessing, probe selection, tuning, and implementation differ. The numerical comparison alone does not establish a statistically reliable improvement over the published method. [Ramaswamy et al., 2001](https://pmc.ncbi.nlm.nih.gov/articles/PMC64998/)
+
+The dataset is small relative to its predictor count, and many cancer classes have eight training tumors. Validation on a new cohort would give a stronger estimate of how well the models generalize. Performance varies substantially by cancer type. Independent validation, with attention to collection center, batch, tumor purity, and patient characteristics, would help assess transportability. Future work could examine probe-selection stability and annotated pathways using development data and independent validation cohorts.
+
+Common preprocessing, selection within fitting folds, and equal weighting of cancer types provide an interpretable framework for comparing the six pipelines.
+
+:::
+
+### Reproducing the Results
+
+Place the `global-cancer-map` folder inside `data/raw/`. It must contain `GCM_Training.res`, `GCM_Training.cls`, `GCM_Test.res`, and `GCM_Test.cls`. Open the QMD in RStudio and select **Render**, or run `quarto render analysis.qmd` from that folder. Rendering verifies the four inputs, runs all tuning and fitting code, and regenerates the results. The tuning can take several minutes or longer. Install the R packages listed in Data Preparation before rendering.
+
+### References
+
+- Ramaswamy S, et al. (2001). Multiclass cancer diagnosis using tumor gene expression signatures. *Proceedings of the National Academy of Sciences*, 98(26), 15149–15154. [Article](https://pmc.ncbi.nlm.nih.gov/articles/PMC64998/) · [Global Cancer Map data supplement](https://pubs.broadinstitute.org/mpr/projects/Global_Cancer_Map/PNAS_Supplementary_Information.pdf)
+- Pavlidis N and Pentheroudakis G. (2012). Cancer of unknown primary site. *The Lancet*, 379(9824), 1428–1435. [Article](https://pubmed.ncbi.nlm.nih.gov/22414598/)
+- Hainsworth JD, et al. (2013). Molecular gene expression profiling to predict the tissue of origin and direct site-specific therapy in patients with carcinoma of unknown primary site. *Journal of Clinical Oncology*, 31(2), 217–223. [Article](https://pubmed.ncbi.nlm.nih.gov/23032625/)
+- Hayashi H, et al. (2019). Randomized phase II trial comparing site-specific treatment based on gene expression profiling with carboplatin and paclitaxel for patients with cancer of unknown primary site. *Journal of Clinical Oncology*, 37(7), 570–579. [Article](https://pubmed.ncbi.nlm.nih.gov/30653423/)
+- Liu X, et al. (2024). Site-specific therapy guided by a 90-gene expression assay versus empirical chemotherapy in patients with cancer of unknown primary (Fudan CUP-001). *The Lancet Oncology*, 25(8), 1092–1102. [Article](https://pubmed.ncbi.nlm.nih.gov/39068945/)

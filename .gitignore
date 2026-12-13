@@ -1,0 +1,33 @@
+# Local archive and original third-party dataset
+/archive/
+/data/raw/
+
+# R sessions, local libraries, and credentials
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Renviron
+.env
+.env.*
+!.env.example
+/renv/library/
+/renv/staging/
+/renv/cache/
+/renv/local/
+
+# Quarto and editor output
+/.quarto/
+/_freeze/
+*_cache/
+*_files/
+.DS_Store
+.AppleDouble
+~$*
+*.swp
+*.swo
+*.log
+
+# Reports and presentations remain local.
+/reports/
+/presentation/
